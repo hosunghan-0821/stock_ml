@@ -198,6 +198,18 @@ def make_preprocessing():
         price_first_start = df.at[d0, "시가"]
         price_first_peak = df.at[d1, "고가"]
 
+        # ② 1차 파동 구간에서 거래대금 최대인 ‘봉’ 선택
+        vol_window = df.loc[d0:d1]
+        idx_mainvol = vol_window["거래대금"].idxmax()
+        main_low_px = vol_window.at[idx_mainvol, "저가"]  # 매물대 하단
+        main_high_px = vol_window.at[idx_mainvol, "고가"]  # 매물대 상단
+
+        # ③ 1차 고점 대비 괴리율(%)
+        pct_main_vol_low = round((price_first_peak - main_low_px) / price_first_peak * 100, 2)
+        pct_main_vol_high = round((price_first_peak - main_high_px) / price_first_peak * 100, 2)
+
+        print(pct_main_vol_low,pct_main_vol_high)
+
         low_zone = df.loc[d1:d2].iloc[1:]
         low_idx = low_zone["저가"].idxmin()
         price_pull_low = low_zone.at[low_idx, "저가"]
@@ -259,7 +271,10 @@ def make_preprocessing():
             rsi_score,  # 17 RSI 점수
             cap_peak_ek,
             days_start_to_peak,
-            main_vol_vs_mcap_pct
+            main_vol_vs_mcap_pct,
+            pct_main_vol_high,
+            pct_main_vol_low
+
         ])
 
     # ── 저장 ───────────────────────────────────────────────────
@@ -285,7 +300,9 @@ def make_preprocessing():
         "RSI점수(1~10)",  # 17
         "시가총액",  # 18
         "상승파동일수",
-        "시가총액 대비 메인 거래대금"
+        "시가총액 대비 메인 거래대금",
+        "메인 매물대 상단 고점대비(%)",
+        "메인 매물대 하단 고점대비(%)"
     ]
     pd.DataFrame(rows, columns=cols).to_csv(DEST, index=False)
     print(f"✓ {DEST} 생성 완료")
