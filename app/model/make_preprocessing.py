@@ -31,6 +31,65 @@ VIX_HIST = pd.Series(dtype="float64")  # ^VIX 1y 종가
 _INDEX_CACHE: dict[str, pd.Series] = {}  # 심벌별 종가 시계열
 
 
+def mode_zone(values, weights, bin_width_pct=0.3, vol_share=0.20):
+    pct = bin_width_pct / 100
+    p_min, p_max = values.min(), values.max()
+    if p_min == p_max:              # 가격이 모두 동일 → 매물대 의미 없음
+        return p_min, p_max
+
+    bins = np.arange(p_min*(1-pct), p_max*(1+pct), p_min*pct)
+    hist, edges = np.histogram(values, bins=bins, weights=weights)
+
+    idx_mode = hist.argmax()
+    cum      = hist[idx_mode]
+    left = right = idx_mode
+    target = weights.sum() * vol_share
+
+    # ── NEW: 확장 실패 감지용 변수 ─────────────────────
+    last_cum = -1
+
+    while cum < target:
+        # 더 확장할 bin이 없으면 탈출
+        if left == 0 and right == len(hist) - 1:
+            break
+
+        extend_left  = hist[left-1]  if left  > 0            else 0
+        extend_right = hist[right+1] if right < len(hist)-1  else 0
+
+        # 둘 다 0 → 더 늘릴 수 없으니 탈출 (무한 루프 방지)
+        if extend_left == 0 and extend_right == 0:
+            break
+
+        # 더 큰 쪽으로 확장
+        if extend_left >= extend_right:
+            left  -= 1;  cum += extend_left
+        else:
+            right += 1;  cum += extend_right
+
+        # NEW: 누적이 변하지 않으면 강제 종료
+        if cum == last_cum:
+            break
+        last_cum = cum
+
+    VAL = edges[left]
+    VAH = edges[right+1]           # edges 길이 = hist+1
+    return VAL, VAH
+
+def weighted_quantile(values, weights, probs):
+    """가중 분위수 계산 helper
+       values : 1-D array-like (가격들)
+       weights: 1-D array-like (거래대금)
+       probs  : 분위수 리스트, 예: [0.15, 0.85]
+    """
+    values, weights = np.array(values), np.array(weights)
+    sorter = np.argsort(values)
+    values, weights = values[sorter], weights[sorter]
+
+    cum_weights = np.cumsum(weights) - 0.5 * weights   # 각 값의 ‘중간’ 위치
+    cum_weights /= cum_weights[-1]                     # 0~1 정규화
+
+    return np.interp(probs, cum_weights, values)
+
 def get_market_cap(ticker: str, date: pd.Timestamp) -> Optional[float]:
     """
     해당 날짜(영업일)의 시가총액(원)을 반환.
@@ -198,17 +257,44 @@ def make_preprocessing():
         price_first_start = df.at[d0, "시가"]
         price_first_peak = df.at[d1, "고가"]
 
-        # ② 1차 파동 구간에서 거래대금 최대인 ‘봉’ 선택
-        vol_window = df.loc[d0:d1]
-        idx_mainvol = vol_window["거래대금"].idxmax()
-        main_low_px = vol_window.at[idx_mainvol, "저가"]  # 매물대 하단
-        main_high_px = vol_window.at[idx_mainvol, "고가"]  # 매물대 상단
+        # # ② 1차 파동 구간에서 거래대금 최대인 ‘봉’ 선택
+        # vol_window = df.loc[d0:d1]
+        # idx_mainvol = vol_window["거래대금"].idxmax()
+        # main_low_px = vol_window.at[idx_mainvol, "저가"]  # 매물대 하단
+        # main_high_px = vol_window.at[idx_mainvol, "고가"]  # 매물대 상단
+        #
+        # # ③ 1차 고점 대비 괴리율(%)
+        # pct_main_vol_low = round((price_first_peak - main_low_px) / price_first_peak * 100, 2)
+        # pct_main_vol_high = round((price_first_peak - main_high_px) / price_first_peak * 100, 2)
 
-        # ③ 1차 고점 대비 괴리율(%)
-        pct_main_vol_low = round((price_first_peak - main_low_px) / price_first_peak * 100, 2)
-        pct_main_vol_high = round((price_first_peak - main_high_px) / price_first_peak * 100, 2)
+        # 1️⃣ 가격·거래대금 시리즈 추출
 
-        print(pct_main_vol_low,pct_main_vol_high)
+
+        if pd.isna(r.main_volume_low) or pd.isna(r.main_volume_high):
+            wave = df.loc[d0:d1]  # d0, d1은 Timestamp
+            avg_price = wave[["시가", "고가", "저가", "종가"]].mean(axis=1)
+            turnover = wave["거래대금"].astype(float)
+
+            # 2️⃣ VAL, VAH 계산 (예: 15%~85% → 총 70% 밸류에어리어)
+            #TRY 1
+            pct_main_vol_low, pct_main_vol_high = weighted_quantile(avg_price, turnover, [0.4, 0.6])
+        else:
+            pct_main_vol_low = r.main_volume_low
+            pct_main_vol_high = r.main_volume_high
+            #TRY 2 폐끼
+        # pct_main_vol_low, pct_main_vol_high = mode_zone(avg_price.values, turnover.values,
+        #                      bin_width_pct=0.8,  # 가격 폭 0.3 % 단위
+        #                      vol_share=0.4)  # 총 거래대금 15 %만 포함
+
+        # TRY 3 내가 손으로 직접 값을 넣기
+
+
+
+        # 3️⃣ 1차 고점 대비 괴리율(%)
+        pct_val = round((price_first_peak - pct_main_vol_low) / price_first_peak * 100, 2)
+        pct_vah = round((price_first_peak - pct_main_vol_high) / price_first_peak * 100, 2)
+
+        print(int(pct_main_vol_low), int(pct_main_vol_high))
 
         low_zone = df.loc[d1:d2].iloc[1:]
         low_idx = low_zone["저가"].idxmin()
@@ -272,8 +358,8 @@ def make_preprocessing():
             cap_peak_ek,
             days_start_to_peak,
             main_vol_vs_mcap_pct,
-            pct_main_vol_high,
-            pct_main_vol_low
+            pct_vah,
+            pct_val
 
         ])
 
